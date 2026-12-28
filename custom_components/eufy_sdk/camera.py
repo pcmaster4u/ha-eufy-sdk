@@ -6,12 +6,18 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
+
+try:
+    from homeassistant.components.camera import CameraEntityCapabilities
+except ImportError:  # Home Assistant before 2026.11 has no two-way audio
+    CameraEntityCapabilities = None
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     ATTRIBUTION,
+    CONF_BATTERY_TWO_WAY_AUDIO,
     CONF_GO2RTC_RTSP_PORT,
     CONF_HOST,
     CONF_LIVE_OUTPUT_RESOLUTION,
@@ -53,6 +59,7 @@ async def async_setup_entry(
             rtsp_port,
             view=view,
             output_resolution=entry.options.get(CONF_LIVE_OUTPUT_RESOLUTION),
+            battery_two_way_audio=entry.options.get(CONF_BATTERY_TWO_WAY_AUDIO, False),
         )
         for sn, dev in coordinator.data.items()
         if dev.get("stream")
@@ -78,6 +85,7 @@ class EufySdkCamera(CoordinatorEntity["EufySdkDataUpdateCoordinator"], Camera):
         *,
         view: dict[str, Any] | None = None,
         output_resolution: str | None = None,
+        battery_two_way_audio: bool = False,
     ) -> None:
         """Bind to a device serial + the bridge address."""
         CoordinatorEntity.__init__(self, coordinator)
@@ -87,6 +95,7 @@ class EufySdkCamera(CoordinatorEntity["EufySdkDataUpdateCoordinator"], Camera):
         self._port = port
         self._rtsp_port = rtsp_port
         self._view = view["view"] if view else 0
+        self._battery_two_way_audio = battery_two_way_audio
         source = (
             next(
                 (
@@ -166,6 +175,40 @@ class EufySdkCamera(CoordinatorEntity["EufySdkDataUpdateCoordinator"], Camera):
             return device.get("restreamAudio") is True
         return False
 
+    def _talk_backchannel(self) -> bool:
+        """
+        Return whether this camera's RTSP restream carries the talk backchannel.
+
+        The bridge adds it to the primary view's own stream (named by the serial) of a
+        camera that reports ``canTalk``; another view or output has none.
+        """
+        device = self.coordinator.data.get(self._sn) or {}
+        return device.get("canTalk") is True and self._stream_id == self._sn
+
+    def _reads_restream(self) -> bool:
+        """
+        Return whether live view reads the bridge's RTSP restream (see stream_source).
+
+        A battery camera reads it when its restream carries live audio, or, with the
+        two-way audio option on, when it carries the talk backchannel.
+        """
+        if not on_battery_power(self.coordinator.data.get(self._sn)):
+            return True
+        return self._restream_audio() or (
+            self._battery_two_way_audio and self._talk_backchannel()
+        )
+
+    def _two_way_audio(self) -> bool:
+        """Return whether the camera can take audio back: a backchannel it reads."""
+        return self._talk_backchannel() and self._reads_restream()
+
+    if CameraEntityCapabilities is not None:
+
+        @property
+        def camera_entity_capabilities(self) -> CameraEntityCapabilities:
+            """Declare two-way audio where the restream carries the talk backchannel."""
+            return CameraEntityCapabilities(two_way_audio=self._two_way_audio())
+
     async def stream_source(self) -> str:
         """
         Return the source Home Assistant reads live video from.
@@ -181,9 +224,12 @@ class EufySdkCamera(CoordinatorEntity["EufySdkDataUpdateCoordinator"], Camera):
         waits for that response as long as the bridge takes, so there is no RTSP
         DESCRIBE deadline to miss while the camera wakes (ha-eufy-sdk#153). A bridge
         that does not send the field keeps that direct feed.
+
+        With the two-way audio option on, a battery camera that can talk reads the
+        restream too, since only the restream carries the talk backchannel; its first
+        live view then waits on the restream like a mains camera's.
         """
-        on_battery = on_battery_power(self.coordinator.data.get(self._sn))
-        if on_battery and not self._restream_audio():
+        if not self._reads_restream():
             return f"http://{self._host}:{self._port}{self._stream_path}"
         return f"rtsp://{self._host}:{self._rtsp_port}/{self._stream_id}"
 
